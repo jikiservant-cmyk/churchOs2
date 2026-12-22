@@ -6,6 +6,7 @@ import {
 import BroadcastComposer from '@/components/BroadcastComposer';
 import { getChurchBySlug } from '@/lib/db';
 import { readWalletWithColumnFallback, walletDerivedBalanceUgx, walletSmsRate } from '@/lib/wallet-read';
+import { fetchAllSupabasePages } from '@/lib/supabase/fetch-all-pages';
 import BroadcastHistory from '@/components/BroadcastHistory';
 import SMSWalletWidget from '@/components/SMSWalletWidget';
 
@@ -163,37 +164,49 @@ export default async function MessagesPage(props: {
       }
     }
 
-    // 2. Fetch members
-    let { data: memberData, error: memberError } = await supabase
-      .schema("church")
-      .from("members")
-      .select("*")
-      .eq("church_id", church.id)
-      .not("phone_number", "is", null);
+    // 2. Fetch the full member audience in stable 1,000-row pages. PostgREST
+    // caps each response at 1,000 rows by default; a single un-ranged select
+    // silently hid every member after that from the individual recipient search.
+    const { data: memberData, error: memberError } = await fetchAllSupabasePages(
+      (from, to) => supabase
+        .schema("church")
+        .from("members")
+        .select("*")
+        .eq("church_id", church.id)
+        .not("phone_number", "is", null)
+        .order("id", { ascending: true })
+        .range(from, to),
+    );
 
     if (memberError) {
+      const error = memberError as { message?: string; details?: string; hint?: string };
       console.error(
         "[MessagesPage] Member fetch error details:",
-        memberError.message,
-        memberError.details,
-        memberError.hint,
+        error.message,
+        error.details,
+        error.hint,
       );
     }
 
-    // 3. Fetch new converts
-    let { data: newConvertsData, error: convertsError } = await supabase
-      .schema("church")
-      .from("new_converts")
-      .select("*")
-      .eq("church_id", church.id)
-      .not("contact", "is", null);
+    // 3. Fetch new converts with the same pagination; they share the selector.
+    const { data: newConvertsData, error: convertsError } = await fetchAllSupabasePages(
+      (from, to) => supabase
+        .schema("church")
+        .from("new_converts")
+        .select("*")
+        .eq("church_id", church.id)
+        .not("contact", "is", null)
+        .order("id", { ascending: true })
+        .range(from, to),
+    );
 
     if (convertsError) {
+      const error = convertsError as { message?: string; details?: string; hint?: string };
       console.error(
         "[MessagesPage] New converts fetch error details:",
-        convertsError.message,
-        convertsError.details,
-        convertsError.hint,
+        error.message,
+        error.details,
+        error.hint,
       );
     }
 
