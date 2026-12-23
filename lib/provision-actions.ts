@@ -2,7 +2,7 @@
 
 import { createAdminClient, createClient } from '@/lib/supabase/server';
 import { headers } from 'next/headers';
-import { canProvisionChurch } from '@/lib/provisioning-security';
+import { canProvisionChurch, resolveLinkedChurchSlug } from '@/lib/provisioning-security';
 import { checkRateLimit, getRateLimitIp } from '@/lib/security/rate-limit';
 import { ensureChurchUsherPasskey } from '@/lib/usher-passkey';
 import { hashChurchInviteCode } from '@/lib/invite-code';
@@ -84,26 +84,65 @@ export async function provisionTenant(prevState: ProvisionState, formData: FormD
   }
 
   if (existingProfile?.tenant_id) {
-    // If they already have a church workspace, redirect them — even if legacy role is 'member'
-    // from shared table before upgrade. Only hard-block truly foreign roles.
-    const { data: existingChurch } = await adminSupabase
+    // A linked profile is never eligible to create another church. First try the
+    // privileged read; if it is unavailable or RLS silently returns no row, try
+    // the authenticated user's own tenant-scoped policy before deciding where
+    // to send them. This preserves the existing-workspace redirect without
+    // widening access across tenants.
+    const adminChurchLookup = await adminSupabase
       .schema('church')
       .from('churches')
       .select('slug')
       .eq('id', existingProfile.tenant_id)
       .maybeSingle();
 
-    if (existingChurch?.slug) {
+    let userChurchLookup: { data: { slug?: string | null } | null; error: unknown | null } = {
+      data: null,
+      error: null,
+    };
+    if (!adminChurchLookup.data?.slug) {
+      userChurchLookup = await supabase
+        .schema('church')
+        .from('churches')
+        .select('slug')
+        .eq('id', existingProfile.tenant_id)
+        .maybeSingle();
+    }
+
+    const linkedChurch = resolveLinkedChurchSlug(adminChurchLookup, userChurchLookup);
+    if (linkedChurch.status === 'found') {
       return {
         success: true,
         tenantId: existingProfile.tenant_id,
-        slug: existingChurch.slug,
-        appType
+        slug: linkedChurch.slug,
+        appType,
       };
     }
-    // They have a tenant_id but no matching church row (e.g. saccos tenant) —
-    // don't let them silently create a second church that overwrites it.
-    // Let canProvisionChurch handle it (will block because tenant_id != null).
+
+    if (linkedChurch.status === 'unavailable') {
+      const summarizeError = (error: unknown) => {
+        if (!error || typeof error !== 'object') return null;
+        const value = error as { code?: unknown; message?: unknown };
+        return {
+          code: typeof value.code === 'string' ? value.code : undefined,
+          message: typeof value.message === 'string' ? value.message : 'Unknown lookup error',
+        };
+      };
+      console.error('[Provisioning] Could not verify the church for an existing tenant:', {
+        privilegedLookup: summarizeError(adminChurchLookup.error),
+        userScopedLookup: summarizeError(userChurchLookup.error),
+      });
+      return { error: 'Unable to verify your existing workspace. Please try again; if this continues, contact support.' };
+    }
+
+    // The profile is linked, but neither permitted lookup found a church row.
+    // This may be a non-church workspace or a missing restored row. Never create
+    // a second church or overwrite that existing tenant association.
+    console.error('[Provisioning] Existing profile tenant has no visible church row:', {
+      tenantId: existingProfile.tenant_id,
+      appType: existingProfile.app_type ?? null,
+    });
+    return { error: 'Your account is already linked to a workspace that could not be found. Please contact support.' };
   }
 
   let currentStep = 'initializing';

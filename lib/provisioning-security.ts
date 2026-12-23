@@ -19,3 +19,28 @@ export function canProvisionChurch(profile: ProvisioningProfile | null): boolean
   if (profile.tenant_id === null && (profile.role === 'pastor' || profile.role === 'member')) return true;
   return false;
 }
+
+export type ChurchSlugLookup = {
+  data: { slug?: string | null } | null;
+  error: unknown | null;
+};
+
+export type LinkedChurchLookupResult =
+  | { status: 'found'; slug: string }
+  | { status: 'unavailable' }
+  | { status: 'missing' };
+
+/**
+ * Resolve a linked church using the privileged read first and the authenticated
+ * user's own RLS-scoped read as a safe fallback. An unreadable row must never be
+ * mistaken for a non-existent church and sent through the new-church gate.
+ */
+export function resolveLinkedChurchSlug(
+  adminLookup: ChurchSlugLookup,
+  userLookup: ChurchSlugLookup,
+): LinkedChurchLookupResult {
+  const slug = adminLookup.data?.slug?.trim() || userLookup.data?.slug?.trim();
+  if (slug) return { status: 'found', slug };
+  if (adminLookup.error || userLookup.error) return { status: 'unavailable' };
+  return { status: 'missing' };
+}
