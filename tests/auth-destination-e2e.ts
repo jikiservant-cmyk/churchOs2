@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it, beforeEach, afterEach } from 'node:test';
-import { resolveLoginDestination } from '@/lib/auth-destination';
+import { formatSupabaseError, resolveLoginDestination } from '@/lib/auth-destination';
 
 /**
  * Where a signed-in visitor is sent — decided against fake PostgREST clients,
@@ -34,7 +34,10 @@ type Scenario = {
   serviceRoleProbe?: unknown[];
   churches?: Row;
   selfScopedChurches?: Row;
-  churchLookupErrors?: { service?: { message: string }; user?: { message: string } };
+  churchLookupErrors?: {
+    service?: { code?: string; message: string; details?: string; hint?: string };
+    user?: { code?: string; message: string; details?: string; hint?: string };
+  };
   denominationAdmin?: Row;
   context?: { data: unknown; error: unknown };
 };
@@ -75,7 +78,7 @@ function makeClient(name: 'service' | 'user', scenario: Scenario) {
   return {
     from: (table: string) => chain(table),
     schema: () => ({ from: (table: string) => chain(table) }),
-    rpc: () => Promise.resolve(scenario.context ?? { data: null, error: new Error('rpc missing') }),
+    rpc: () => Promise.resolve(scenario.context ?? { data: [], error: null }),
   } as never;
 }
 
@@ -95,6 +98,22 @@ async function resolveFor(scenario: Scenario, allowProvisioningRedirect = true) 
 
 const ENV_KEYS = ['NEXT_PUBLIC_SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'ACTIVATION_GATE_LEGACY_NULL'] as const;
 const saved: Record<string, string | undefined> = {};
+
+describe('Supabase lookup diagnostics', () => {
+  it('preserves the fields on plain PostgREST error objects instead of logging [object Object]', () => {
+    assert.deepEqual(JSON.parse(formatSupabaseError({
+      code: '42883',
+      message: 'operator does not exist: uuid = text',
+      details: 'comparison failed',
+      hint: 'cast one side to the matching type',
+    })), {
+      code: '42883',
+      message: 'operator does not exist: uuid = text',
+      details: 'comparison failed',
+      hint: 'cast one side to the matching type',
+    });
+  });
+});
 
 beforeEach(() => {
   for (const key of ENV_KEYS) {
@@ -180,6 +199,28 @@ describe('Login destination — the activation screen owns an unpaid church', ()
       churches: churchRow({ activation_status: 'pending_payment' }),
     });
     assert.equal(destination.href, `/${SLUG}/admin/activation`);
+  });
+
+  it('logs SQLSTATE details from a returned context-RPC error and safely falls back to the linked profile', async () => {
+    const warnings: unknown[][] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    let destination: Awaited<ReturnType<typeof resolveFor>> | undefined;
+    try {
+      destination = await resolveFor({
+        context: { data: null, error: { code: '42883', message: 'operator does not exist: uuid = text' } },
+        serviceRoleProfile: { tenant_id: TENANT, role: 'pastor' },
+        serviceRoleProbe: [{ id: PASTOR }],
+        churches: churchRow({ activation_status: 'active' }),
+      });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.equal(destination?.href, `/${SLUG}/admin`);
+    assert.ok(warnings.some((args) => String(args[0]).includes('my_login_context returned an error')
+      && String(args[1]).includes('42883')
+      && String(args[1]).includes('uuid = text')));
   });
 
   it('leaves an overseer and a platform admin alone', async () => {
@@ -269,16 +310,34 @@ describe('Login destination — an unreadable table is never called a missing pr
     assert.equal(destination.reason, 'church-admin');
   });
 
-  it('fails closed when a linked church slug cannot be read instead of offering provisioning', async () => {
-    const destination = await resolveFor({
-      serviceRoleProfile: { tenant_id: TENANT, role: 'pastor' },
-      serviceRoleProbe: [{ id: PASTOR }],
-      churches: null,
-      selfScopedChurches: null,
-    });
-    assert.equal(destination.href, null);
-    assert.equal(destination.needsProvisioning, false);
-    assert.equal(destination.reason, 'linked-church-unavailable');
+  it('fails closed when a linked church slug cannot be read and keeps both PostgREST error codes in logs', async () => {
+    const errors: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args);
+    let destination: Awaited<ReturnType<typeof resolveFor>> | undefined;
+    try {
+      destination = await resolveFor({
+        serviceRoleProfile: { tenant_id: TENANT, role: 'pastor' },
+        serviceRoleProbe: [{ id: PASTOR }],
+        churches: null,
+        selfScopedChurches: null,
+        churchLookupErrors: {
+          service: { code: '42883', message: 'operator does not exist: uuid = text' },
+          user: { code: '42501', message: 'permission denied for table admin_profiles' },
+        },
+      });
+    } finally {
+      console.error = originalError;
+    }
+    assert.equal(destination?.href, null);
+    assert.equal(destination?.needsProvisioning, false);
+    assert.equal(destination?.reason, 'linked-church-unavailable');
+    assert.ok(errors.some((args) => String(args[0]).includes('service-role church lookup failed')
+      && String(args[1]).includes('42883')
+      && String(args[1]).includes('uuid = text')));
+    assert.ok(errors.some((args) => String(args[0]).includes('self-scoped church lookup failed')
+      && String(args[1]).includes('42501')
+      && String(args[1]).includes('permission denied')));
   });
 
   it('denies a member account without inventing a destination for it', async () => {
