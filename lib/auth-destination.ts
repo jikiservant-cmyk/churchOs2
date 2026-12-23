@@ -68,6 +68,9 @@ export async function resolveLoginDestination(options: {
   //    normal — some databases never received it — so a failure is not a denial.
   try {
     const { data: contextData, error: contextError } = await userClient.rpc('my_login_context');
+    if (contextError && (contextError as { code?: string }).code !== 'PGRST202') {
+      console.warn(`[${surface}] my_login_context returned an error; falling back to profile reads:`, formatSupabaseError(contextError));
+    }
     if (!contextError && Array.isArray(contextData) && contextData.length > 0) {
       const ctx = contextData[0];
       if (ctx?.account_type === 'overseer') {
@@ -86,7 +89,7 @@ export async function resolveLoginDestination(options: {
       }
     }
   } catch (contextError) {
-    console.warn(`[${surface}] my_login_context unavailable, falling back to profile reads:`, describe(contextError));
+    console.warn(`[${surface}] my_login_context unavailable, falling back to profile reads:`, formatSupabaseError(contextError));
   }
 
   // 2. Identity, through the same verifier the admin layout uses.
@@ -147,7 +150,7 @@ export async function resolveLoginDestination(options: {
       church = selfScopedChurch.data;
       churchReadPath = 'self-scoped';
       if (selfScopedChurch.error) {
-        console.error(`[${surface}] self-scoped church lookup failed:`, describe(selfScopedChurch.error));
+        console.error(`[${surface}] self-scoped church lookup failed:`, formatSupabaseError(selfScopedChurch.error));
       }
     }
 
@@ -159,7 +162,7 @@ export async function resolveLoginDestination(options: {
     }
 
     if (privilegedChurch.error) {
-      console.error(`[${surface}] service-role church lookup failed:`, describe(privilegedChurch.error));
+      console.error(`[${surface}] service-role church lookup failed:`, formatSupabaseError(privilegedChurch.error));
     }
     // A profile with tenant_id is already linked. A missing/unreadable church
     // row is a verification failure, never evidence that the user should create
@@ -210,8 +213,25 @@ function entryHrefForChurch(slug: string, church: unknown): string {
   return gate.decision === 'pay' ? activationPathFor(slug) : churchAdminPathFor(slug);
 }
 
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error?.toString?.() ?? error);
+export function formatSupabaseError(error: unknown): string {
+  if (!error || typeof error !== 'object') return String(error);
+
+  const value = error as Record<string, unknown>;
+  const fields = ['name', 'code', 'message', 'details', 'hint', 'status', 'statusCode'] as const;
+  const summary = Object.fromEntries(
+    fields.flatMap((field) => {
+      const fieldValue = value[field];
+      return typeof fieldValue === 'string' || typeof fieldValue === 'number'
+        ? [[field, fieldValue]]
+        : [];
+    }),
+  );
+
+  try {
+    return JSON.stringify(Object.keys(summary).length > 0 ? summary : error);
+  } catch {
+    return '[unserializable Supabase error]';
+  }
 }
 
 /** Exported for tests: the gate under the exact shape login uses. */
