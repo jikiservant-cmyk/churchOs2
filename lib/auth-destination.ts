@@ -135,23 +135,39 @@ export async function resolveLoginDestination(options: {
     && CHURCH_ADMIN_ROLES_AT_LOGIN.includes(profile.role)
     && profile.tenant_id
   ) {
-    const { data: church, error: churchError } = await adminClient
-      .schema('church')
-      .from('churches')
-      .select('id, slug, activation_status, activation_paid_at')
-      .eq('id', profile.tenant_id)
-      .maybeSingle();
+    const privilegedChurch = await readChurchById(adminClient, profile.tenant_id);
+    let church = privilegedChurch.data;
+    let churchReadPath = 'service-role';
 
-    if (churchError) {
-      console.error(`[${surface}] church lookup failed:`, describe(churchError));
+    // As with admin_profiles, a post-migration RLS policy gap can turn a
+    // privileged church query into an empty result with no error. Retry only
+    // the same tenant id through the signed-in user's own church-scoped RLS.
+    if (!church?.slug) {
+      const selfScopedChurch = await readChurchById(userClient, profile.tenant_id);
+      church = selfScopedChurch.data;
+      churchReadPath = 'self-scoped';
+      if (selfScopedChurch.error) {
+        console.error(`[${surface}] self-scoped church lookup failed:`, describe(selfScopedChurch.error));
+      }
     }
+
     if (church?.slug) {
+      if (churchReadPath === 'self-scoped') {
+        console.warn(`[${surface}] service-role church lookup returned no slug; recovered via tenant-scoped caller read.`);
+      }
       return none('church-admin', { href: entryHrefForChurch(church.slug, church) });
     }
-    return none('no-church-row', {
-      href: options.allowProvisioningRedirect ? PROVISIONING_PATH : null,
-      needsProvisioning: true,
+
+    if (privilegedChurch.error) {
+      console.error(`[${surface}] service-role church lookup failed:`, describe(privilegedChurch.error));
+    }
+    // A profile with tenant_id is already linked. A missing/unreadable church
+    // row is a verification failure, never evidence that the user should create
+    // another church.
+    console.error(`[${surface}] linked tenant has no visible church slug; refusing provisioning.`, {
+      tenantId: profile.tenant_id,
     });
+    return none('linked-church-unavailable');
   }
   if (!profile || !profile.tenant_id) {
     // A missing profile is only a provisioning case for `/`. The login screens
@@ -162,6 +178,23 @@ export async function resolveLoginDestination(options: {
     });
   }
   return none(`role-${profile.role}`, { accessDenied: true });
+}
+
+async function readChurchById(
+  client: Reader,
+  tenantId: string,
+): Promise<{ data: ({ id?: string; slug?: string | null; activation_status?: string | null; activation_paid_at?: string | null }) | null; error: unknown | null }> {
+  try {
+    const { data, error } = await client
+      .schema('church')
+      .from('churches')
+      .select('id, slug, activation_status, activation_paid_at')
+      .eq('id', tenantId)
+      .maybeSingle();
+    return { data: data ?? null, error: error ?? null };
+  } catch (error) {
+    return { data: null, error };
+  }
 }
 
 /**
