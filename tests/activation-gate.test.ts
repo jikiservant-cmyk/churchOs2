@@ -138,16 +138,9 @@ describe('Activation gate — the disagreement that let unpaid churches through'
 
   test('signing in sends an unpaid pastor to the payment screen, not to a dashboard that bounces', () => {
     const actions = source('../lib/auth-actions.ts');
-    assert.match(actions, /activation-gate/, 'the login action routes around the gate');
-    // Every church destination must come from the shared helper. A literal
-    // `/${slug}/admin` return is what made a pastor re-trace login -> dashboard
-    // -> activation by hand.
-    const literalAdminRedirects = actions
-      .split('\n')
-      .filter((line) => line.includes('redirectTo: `/${') && line.includes('}/admin`'));
-    assert.deepEqual(literalAdminRedirects, [], 'login still hardcodes the portal path');
-    assert.equal((actions.match(/churchHomeHref\(/g) ?? []).length >= 4, true,
-      'each church branch must resolve its destination through the gate');
+    assert.match(actions, /auth-destination/, 'the login action delegates to the shared destination resolver');
+    assert.match(actions, /resolveLoginDestination\(/, 'the login action uses the resolver that applies the activation gate');
+    assert.match(actions, /existing church workspace/i, 'an unreadable existing church must not become a provisioning redirect');
   });
 
   test('the settlement path refuses to double-charge a church the gate already accepts', () => {

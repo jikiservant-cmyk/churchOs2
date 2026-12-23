@@ -33,6 +33,8 @@ type Scenario = {
   selfScopedProfile?: Row;
   serviceRoleProbe?: unknown[];
   churches?: Row;
+  selfScopedChurches?: Row;
+  churchLookupErrors?: { service?: { message: string }; user?: { message: string } };
   denominationAdmin?: Row;
   context?: { data: unknown; error: unknown };
 };
@@ -50,7 +52,11 @@ function makeClient(name: 'service' | 'user', scenario: Scenario) {
         error: null,
       };
     }
-    if (table === 'churches') return { data: scenario.churches ?? null, error: null };
+    if (table === 'churches') {
+      return name === 'service'
+        ? { data: scenario.churches ?? null, error: scenario.churchLookupErrors?.service ?? null }
+        : { data: scenario.selfScopedChurches ?? null, error: scenario.churchLookupErrors?.user ?? null };
+    }
     if (table === 'denomination_admins') return { data: scenario.denominationAdmin ?? null, error: null };
     return { data: null, error: null };
   };
@@ -239,14 +245,40 @@ describe('Login destination — an unreadable table is never called a missing pr
     assert.equal(login.needsProvisioning, true);
   });
 
-  it('reports a church that has no row as a provisioning gap, not as a payment screen', async () => {
+  it('recovers a linked pastor when service-role church lookup silently returns no row', async () => {
     const destination = await resolveFor({
       serviceRoleProfile: { tenant_id: TENANT, role: 'pastor' },
       serviceRoleProbe: [{ id: PASTOR }],
       churches: null,
+      selfScopedChurches: churchRow({ activation_status: 'active' }),
     });
-    assert.equal(destination.href, '/signup/provision');
-    assert.equal(destination.needsProvisioning, true);
+    assert.equal(destination.href, `/${SLUG}/admin`);
+    assert.equal(destination.reason, 'church-admin');
+    assert.equal(destination.needsProvisioning, false);
+  });
+
+  it('recovers a linked pastor when service-role church lookup errors', async () => {
+    const destination = await resolveFor({
+      serviceRoleProfile: { tenant_id: TENANT, role: 'pastor' },
+      serviceRoleProbe: [{ id: PASTOR }],
+      churches: null,
+      churchLookupErrors: { service: { message: 'service role schema lookup denied' } },
+      selfScopedChurches: churchRow({ activation_status: 'active' }),
+    });
+    assert.equal(destination.href, `/${SLUG}/admin`);
+    assert.equal(destination.reason, 'church-admin');
+  });
+
+  it('fails closed when a linked church slug cannot be read instead of offering provisioning', async () => {
+    const destination = await resolveFor({
+      serviceRoleProfile: { tenant_id: TENANT, role: 'pastor' },
+      serviceRoleProbe: [{ id: PASTOR }],
+      churches: null,
+      selfScopedChurches: null,
+    });
+    assert.equal(destination.href, null);
+    assert.equal(destination.needsProvisioning, false);
+    assert.equal(destination.reason, 'linked-church-unavailable');
   });
 
   it('denies a member account without inventing a destination for it', async () => {

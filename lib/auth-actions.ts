@@ -5,28 +5,7 @@ import { redirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import { checkRateLimit, getRateLimitIp } from '@/lib/security/rate-limit';
 import { validateSignupCredentials } from '@/lib/signup-security';
-import { activationPathFor, churchAdminPathFor, resolveActivationGate, type ActivationGateRow } from '@/lib/activation-gate';
-
-/**
- * The one place a church's post-login destination is decided.
- *
- * A workspace that has not paid its activation fee has exactly one screen. The
- * admin layout bounces `/{slug}/admin` to it anyway; sending the pastor there
- * from the login itself means the sign-in never lands on a dashboard it has to
- * immediately leave, and — crucially — a pastor who is already signed in is
- * never handed back to the login form to start again.
- *
- * When the church row could not be read at all, the portal path is returned
- * unchanged: the layout applies the same rule with the same row, and inventing a
- * destination here would risk a bounce loop between the two.
- */
-function churchHomeHref(slug: string, church: ActivationGateRow | null | undefined): string {
-  if (!slug) return '/';
-  if (!church) return churchAdminPathFor(slug);
-  return resolveActivationGate(church).decision === 'pay'
-    ? activationPathFor(slug)
-    : churchAdminPathFor(slug);
-}
+import { resolveLoginDestination } from '@/lib/auth-destination';
 
 export type AuthState = {
   error?: string;
@@ -38,7 +17,6 @@ export type AuthState = {
 export async function login(prevState: AuthState, formData: FormData): Promise<AuthState> {
   const email = (formData.get('email') as string || '').trim();
   const password = formData.get('password') as string;
-  const churchSlug = formData.get('churchSlug') as string;
 
   if (!email || !password) {
     return { error: 'Email and password are required' };
@@ -69,170 +47,31 @@ export async function login(prevState: AuthState, formData: FormData): Promise<A
       return { success: true, redirectTo: returnTo };
     }
 
-    // The global platform role takes precedence over denomination/church context.
-    const adminSupabase = await createAdminClient();
-    const { data: signedInProfile } = await adminSupabase
-      .from('admin_profiles')
-      .select('role, tenant_id')
-      .eq('id', authData.user.id)
-      .maybeSingle();
-    if (signedInProfile?.role === 'super_admin') {
-      return { success: true, redirectTo: '/super-admin/overseers' };
+    // Use the same verified routing decision as the login pages. In particular,
+    // an existing tenant link whose church slug cannot be read is an unavailable
+    // workspace, not a new-church provisioning case.
+    const destination = await resolveLoginDestination({
+      userClient: supabase,
+      adminClient: await createAdminClient(),
+      userId: authData.user.id,
+      surface: 'Login action',
+      allowProvisioningRedirect: true,
+    });
+
+    if (destination.href) {
+      return { success: true, redirectTo: destination.href };
     }
-
-    // If an existing pastor/admin also has a denomination-admin link, preserve
-    // their church dashboard as the default login destination. They can still
-    // open /overseer directly because access is checked against denomination_admins.
-    if (['pastor', 'admin'].includes(signedInProfile?.role || '') && signedInProfile?.tenant_id) {
-      const { data: church } = await adminSupabase
-        .schema('church')
-        .from('churches')
-        .select('slug, activation_status, activation_paid_at')
-        .eq('id', signedInProfile.tenant_id)
-        .maybeSingle();
-      if (church?.slug) {
-        return { success: true, redirectTo: churchHomeHref(church.slug, church) };
-      }
-    }
-
-    // 2. Call my_login_context RPC and route based on its result
-    try {
-      const { data: contextData, error: contextError } = await supabase.rpc('my_login_context');
-      if (!contextError && Array.isArray(contextData) && contextData.length > 0) {
-        const context = contextData[0];
-
-        if (context?.account_type === 'overseer') {
-          const overseerUrl = context.denomination_slug ? `/d/${context.denomination_slug}/overseer` : '/overseer';
-          return { success: true, redirectTo: overseerUrl };
-        } else if (context?.account_type === 'pastor') {
-          const { data: profile } = await adminSupabase
-            .from('admin_profiles')
-            .select('tenant_id')
-            .eq('id', authData.user.id)
-            .maybeSingle();
-
-          if (profile?.tenant_id) {
-            const { data: church } = await adminSupabase
-              .schema('church')
-              .from('churches')
-              .select('slug, activation_status, activation_paid_at')
-              .eq('id', profile.tenant_id)
-              .maybeSingle();
-
-            if (church?.slug) {
-              return { success: true, redirectTo: churchHomeHref(church.slug, church) };
-            }
-          }
-
-          if (churchSlug && churchSlug !== 'admin') {
-            // Slug from the sign-in form, no church row behind it: the helper
-            // returns the portal path unchanged and lets the layout gate decide.
-            return { success: true, redirectTo: churchHomeHref(churchSlug, null) };
-          }
-
-          return { success: true, redirectTo: '/signup/provision' };
-        }
-      }
-    } catch (contextErr) {
-      console.warn('[Auth] my_login_context RPC not available, using fallback:', contextErr);
-    }
-
-    // 3. Fallback: Verify Role and find Church Slug in admin_profiles
-    // Reuse the server-side admin client to bypass RLS restrictions on admin_profiles.
-    let profile = null;
-    let profileError = null;
-
-    // Attempt 1: Fetch by ID
-    const { data: idData, error: idError } = await adminSupabase
-      .from('admin_profiles')
-      .select('role, tenant_id, email, app_type')
-      .eq('id', authData.user.id)
-      .maybeSingle();
-    
-    if (idData) {
-      profile = idData;
-    } else {
-      profileError = idError;
-    }
-
-    // Attempt 2: Fallback to Email
-    if (!profile) {
-      const { data: emailData, error: emailError } = await adminSupabase
-        .from('admin_profiles')
-        .select('role, tenant_id, email, app_type')
-        .eq('email', email)
-        .maybeSingle();
-      
-      if (emailData) {
-        profile = emailData;
-      } else {
-        profileError = emailError;
-      }
-    }
-
-    // The platform super-admin is a global role and does not need a church tenant.
-    if (profile?.role === 'super_admin') {
-      return { success: true, redirectTo: '/super-admin/overseers' };
-    }
-
-    // Overseer access is granted by the denomination membership relation, not
-    // by admin_profiles.role. Check it before the church-provisioning fallback.
-    const { data: overseerLink } = await adminSupabase
-      .schema('church')
-      .from('denomination_admins')
-      .select('user_id')
-      .eq('user_id', authData.user.id)
-      .maybeSingle();
-    if (overseerLink?.user_id === authData.user.id) {
-      return { success: true, redirectTo: '/overseer' };
-    }
-
-    // If no profile or no tenant_id exists yet, the authenticated user has not provisioned their church workspace.
-    // Send them to /signup/provision instead of kicking them out with Access Denied!
-    if (!profile || !profile.tenant_id) {
-      return { success: true, redirectTo: '/signup/provision' };
-    }
-
-    // Allow strictly pastor roles for church admin
-    const authorizedRoles = ['pastor', 'admin'];
-    if (!authorizedRoles.includes(profile.role.toLowerCase())) {
+    if (destination.accessDenied) {
       await supabase.auth.signOut();
-      return { error: `Access Denied: Role '${profile.role}' does not have admin access.` };
+      return { error: 'Access denied: this account does not have access to a church admin workspace.' };
     }
-
-    // 3. Get the correct slug from churches
-    let targetSlug: string | null = null;
-    let targetChurch: ActivationGateRow | null = null;
-    const tenantId = profile.tenant_id;
-    const appType = profile.app_type;
-    
-    if (tenantId) {
-      if (appType === 'church' || (!appType && ['pastor', 'admin'].includes(profile.role))) {
-        // Use Admin Client to query church schema, bypassing RLS!
-        const adminSupabase = await createAdminClient();
-        const { data: church } = await adminSupabase
-          .schema('church')
-          .from('churches')
-          .select('slug, activation_status, activation_paid_at')
-          .eq('id', tenantId)
-          .maybeSingle();
-        
-        if (church?.slug) {
-          targetSlug = church.slug;
-          targetChurch = church;
-        }
-      }
-    }
-
-    if (!targetSlug && churchSlug && churchSlug !== 'admin') {
-      targetSlug = churchSlug;
-    }
-
-    if (!targetSlug) {
+    if (destination.needsProvisioning) {
       return { success: true, redirectTo: '/signup/provision' };
     }
 
-    return { success: true, redirectTo: churchHomeHref(targetSlug, targetChurch) };
+    return {
+      error: 'We could not verify your existing church workspace. Please try again; if this continues, contact support. Do not create another church.',
+    };
   } catch (err: any) {
     if (err?.message === 'NEXT_REDIRECT' || err?.__next_redirect || err?.digest?.startsWith?.('NEXT_REDIRECT')) throw err;
     console.error('[Auth] Login exception:', err);
