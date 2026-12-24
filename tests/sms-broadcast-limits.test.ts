@@ -25,6 +25,8 @@ test('HTTP enqueue route and durable queue action share the 2,000 recipient cap'
   assert.match(enqueueRoute, /MAX_BROADCAST_REQUEST_BYTES/);
   assert.match(enqueueRoute, /RECIPIENT_LOOKUP_CHUNK_SIZE = 100/);
   assert.match(enqueueRoute, /\.in\('id', idChunk\)/);
+  assert.match(enqueueRoute, /\.from\('new_converts'\)[\s\S]*?\.select\('id, name, contact'\)/);
+  assert.match(enqueueRoute, /full_name: convert\.name,[\s\S]*?phone_number: convert\.contact/);
   assert.match(queueActions, /params\.recipients\.length > MAX_RECIPIENTS_PER_BROADCAST/);
   assert.doesNotMatch(queueActions, /recipients\.length > 250/);
 });
