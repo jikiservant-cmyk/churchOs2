@@ -27,22 +27,10 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 // Being on this list means: a database built from this repository is missing
 // the function, and nothing in CI would have noticed before this test existed.
 const NOT_IN_REPO = new Set([
-  // Login path — a rebuilt database cannot authenticate anyone.
-  'my_login_context',
   // Provisioning. Actively being captured; see migrations/013 and
-  // scripts/capture-rpc.mjs.
+  // scripts/capture-rpc.mjs. Login and denomination RPC gaps were closed by
+  // migrations/027_denomination_layer.sql, so they must no longer be listed.
   'provision_church_v3',
-  // Denomination / overseer surface.
-  'create_denomination_overseer_invite',
-  'get_denomination_branding',
-  'join_denomination_with_invite',
-  'redeem_denomination_overseer_invite',
-  'overseer_church_summary',
-  'overseer_create_invite',
-  'overseer_denomination_totals',
-  'overseer_detach_church',
-  'overseer_list_invites',
-  'overseer_revoke_invite',
 ]);
 
 const KNOWN_UNSOURCED = NOT_IN_REPO;
