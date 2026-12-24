@@ -143,7 +143,7 @@ export async function POST(req: Request) {
           adminSupabaseForAuth
             .schema('church')
             .from('new_converts')
-            .select('id, full_name, phone_number')
+            .select('id, name, contact')
             .eq('church_id', churchId)
             .in('id', idChunk),
         ]);
@@ -156,7 +156,20 @@ export async function POST(req: Request) {
           return NextResponse.json({ error: 'Could not verify broadcast recipients. Please try again.' }, { status: 503 });
         }
 
-        for (const recipient of [...(membersRes.data ?? []), ...(convertsRes.data ?? [])]) {
+        const batchRecipients = [
+          ...(membersRes.data ?? []).map((member) => ({
+            id: member.id,
+            full_name: member.full_name,
+            phone_number: member.phone_number,
+          })),
+          // church.new_converts uses the deployed columns `name` and `contact`.
+          ...(convertsRes.data ?? []).map((convert) => ({
+            id: convert.id,
+            full_name: convert.name,
+            phone_number: convert.contact,
+          })),
+        ];
+        for (const recipient of batchRecipients) {
           const phoneNumber = normalizeUgPhone(recipient.phone_number);
           if (phoneNumber) {
             verifiedRecipients.push({

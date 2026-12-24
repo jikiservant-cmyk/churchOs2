@@ -18,13 +18,15 @@ const ACCESS_TOKEN = 'synthetic-broadcast-user-token';
 const SERVICE_KEY = 'synthetic-broadcast-service-key';
 const DISPATCH_SECRET = 'synthetic-broadcast-dispatch-secret';
 const RECIPIENT_COUNT = 2_000;
+const MEMBER_COUNT = RECIPIENT_COUNT - 1;
+const CONVERT_ID = `00000000-0000-4000-8000-${String(RECIPIENT_COUNT).padStart(12, '0')}`;
 
-test('SMS broadcast POST accepts, durably queues, and dispatches all 2,000 authorized recipients', async () => {
+test('SMS broadcast POST accepts members and converts using their actual schema, then dispatches all 2,000', async () => {
   const oldEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
   const previousNodeAsyncStorage = (globalThis as typeof globalThis & { AsyncLocalStorage?: typeof AsyncLocalStorage }).AsyncLocalStorage;
   const members = new Map<string, { id: string; full_name: string; phone_number: string }>();
-  for (let i = 1; i <= RECIPIENT_COUNT; i++) {
+  for (let i = 1; i <= MEMBER_COUNT; i++) {
     const id = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
     members.set(id, {
       id,
@@ -32,6 +34,13 @@ test('SMS broadcast POST accepts, durably queues, and dispatches all 2,000 autho
       phone_number: `+25677${String(i).padStart(7, '0')}`,
     });
   }
+  // Match church.new_converts in supabase-schema.sql: no full_name or
+  // phone_number columns exist on that table.
+  const converts = new Map([[CONVERT_ID, {
+    id: CONVERT_ID,
+    name: 'Convert Person',
+    contact: '+256770009999',
+  }]]);
 
   let insertedRows: Array<Record<string, unknown>> = [];
   let returnedQueueIds: Array<{ id: string }> = [];
@@ -87,7 +96,14 @@ test('SMS broadcast POST accepts, durably queues, and dispatches all 2,000 autho
       const ids = filter.startsWith('in.(') ? filter.slice(4, -1).split(',') : [];
       maxRecipientLookupSize = Math.max(maxRecipientLookupSize, ids.length);
       assert.ok(ids.length > 0 && ids.length <= 100, `recipient lookup chunk had ${ids.length} IDs`);
-      if (url.pathname.endsWith('/new_converts')) return json([]);
+      if (url.pathname.endsWith('/new_converts')) {
+        assert.equal(url.searchParams.get('select'), 'id,name,contact');
+        return json(ids.flatMap((id) => {
+          const convert = converts.get(id);
+          return convert ? [convert] : [];
+        }));
+      }
+      assert.equal(url.searchParams.get('select'), 'id,full_name,phone_number');
       return json(ids.flatMap((id) => {
         const member = members.get(id);
         return member ? [member] : [];
@@ -163,7 +179,7 @@ test('SMS broadcast POST accepts, durably queues, and dispatches all 2,000 autho
         churchId: CHURCH_ID,
         message: 'Hello {first_name}, this is your church.',
         audience: 'all',
-        recipients: [...members.keys()].map((id) => ({ id })),
+        recipients: [...members.keys(), CONVERT_ID].map((id) => ({ id })),
       }),
     });
 
@@ -193,7 +209,8 @@ test('SMS broadcast POST accepts, durably queues, and dispatches all 2,000 autho
     assert.equal(result.enqueued, RECIPIENT_COUNT);
     assert.match(result.broadcastId, /^[0-9a-f-]{36}$/);
     assert.equal(insertedRows.length, RECIPIENT_COUNT);
-    assert.ok(insertedRows.every((row) => String(row.body).startsWith('Hello Member')));
+    assert.equal(insertedRows.filter((row) => String(row.body).startsWith('Hello Member')).length, MEMBER_COUNT);
+    assert.equal(insertedRows.filter((row) => String(row.body).startsWith('Hello Convert')).length, 1);
     assert.equal(maxRecipientLookupSize, 100, 'authorization lookups stay within safe URI-sized chunks');
     assert.equal(typeof completedAfterResponse, 'function', 'the production after-response dispatch was scheduled');
 
