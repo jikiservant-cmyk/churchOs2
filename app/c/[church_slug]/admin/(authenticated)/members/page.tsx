@@ -5,6 +5,7 @@ import CSVUploader from '@/components/CSVUploader';
 import SearchInput from '@/components/SearchInput';
 import Link from 'next/link';
 import { Suspense } from 'react';
+import { fetchAllSupabasePages } from '@/lib/supabase/fetch-all-pages';
 
 import PaginatedMembersList from '@/components/PaginatedMembersList';
 import SubmitButton from '@/components/SubmitButton';
@@ -20,20 +21,28 @@ export default async function MembersPage(props: {
   // Enforce tenant authorization and verified context (MT-09)
   const { church, supabase } = await requireTenant(resolvedParams.church_slug);
 
-  // Fetch members scoped to verified tenant
-  let query = supabase
-    .schema('church')
-    .from('members')
-    .select('*')
-    .eq('church_id', church.id);
+  // Fetch the complete tenant-scoped roster in stable pages. PostgREST only
+  // returns a bounded number of rows per request; a single select() silently
+  // truncated large churches, so keep paging until the final short page.
+  const { data: members, error } = await fetchAllSupabasePages(
+    (from, to) => {
+      let query = supabase
+        .schema('church')
+        .from('members')
+        .select('*')
+        .eq('church_id', church.id);
 
-  if (searchParams.q) {
-    query = query.ilike('full_name', `%${searchParams.q}%`);
-  }
+      if (searchParams.q) {
+        query = query.ilike('full_name', `%${searchParams.q}%`);
+      }
 
-  const { data: members, error } = await query
-    .order('created_at', { ascending: false })
-    .limit(200);
+      return query
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true })
+        .range(from, to);
+    },
+    500,
+  );
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">

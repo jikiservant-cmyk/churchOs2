@@ -13,7 +13,7 @@ export default function PaginatedMembersList({
   churchSlug: string;
   error: any;
 }) {
-  const [visibleCount, setVisibleCount] = useState(5); // Show 5 initially
+  const [visibleCount, setVisibleCount] = useState(25); // Render the first page, then reveal more on demand
 
   if (error) {
     return (
@@ -40,6 +40,9 @@ export default function PaginatedMembersList({
 
   return (
     <>
+      <p className="px-5 py-3 text-xs font-medium text-[#9A7E65]" aria-live="polite">
+        Showing {visibleMembers.length.toLocaleString()} of {members.length.toLocaleString()} members
+      </p>
       <ul className="divide-y divide-[rgba(90,55,20,0.08)]">
         {visibleMembers.map((member) => (
           <li key={member.id} className="p-5 hover:bg-[rgba(90,55,20,0.02)] transition-colors flex items-center justify-between group">
@@ -72,12 +75,18 @@ export default function PaginatedMembersList({
       </ul>
       
       {hasMore && (
-        <div className="p-5 text-center border-t border-[rgba(90,55,20,0.08)] bg-white/30 rounded-b-2xl">
-          <button 
-            onClick={() => setVisibleCount(prev => prev + 10)}
+        <div className="p-5 text-center border-t border-[rgba(90,55,20,0.08)] bg-white/30 rounded-b-2xl flex flex-wrap justify-center gap-3">
+          <button
+            onClick={() => setVisibleCount(prev => prev + 50)}
             className="px-6 py-2 bg-[rgba(90,55,20,0.05)] text-[#1E1208] text-sm font-bold rounded-xl hover:bg-[rgba(90,55,20,0.1)] transition-colors"
           >
             See More Members ({members.length - visibleCount} remaining)
+          </button>
+          <button
+            onClick={() => setVisibleCount(members.length)}
+            className="px-6 py-2 bg-[#2B1A0E] text-[#F5E6CE] text-sm font-bold rounded-xl hover:bg-[#3D2614] transition-colors"
+          >
+            Show All {members.length.toLocaleString()} Members
           </button>
         </div>
       )}

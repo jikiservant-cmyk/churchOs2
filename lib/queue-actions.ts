@@ -3,6 +3,10 @@ import { normalizeUgPhone } from '@/lib/utils';
 import { tenantScopedAdmin } from '@/lib/supabase/tenant-scoped';
 import { isSmsWithinSegmentLimit } from '@/supabase/functions/_shared/sms-length';
 import { hasSmsQueueStatus, SMS_QUEUE_STATUS } from '@/lib/sms-queue-status';
+import { MAX_RECIPIENTS_PER_BROADCAST } from '@/lib/sms-broadcast-limits';
+import { fetchAllSupabasePages } from '@/lib/supabase/fetch-all-pages';
+
+const BROADCAST_QUEUE_PAGE_SIZE = 500;
 
 export interface EnqueueBroadcastParams {
   tenantId: string;
@@ -33,6 +37,13 @@ export interface BroadcastStatus {
   completedAt: string | null;
 }
 
+type QueueStatusRow = {
+  status?: unknown;
+  created_at?: string | null;
+  processed_at?: string | null;
+  updated_at?: string | null;
+};
+
 /**
  * Persist one lowercase-pending queue row per recipient. The batch UUID is
  * embedded in each row's idempotency key, avoiding any assumed batch column
@@ -42,8 +53,8 @@ export async function enqueueBroadcast(params: EnqueueBroadcastParams): Promise<
   if (!params.tenantId || typeof params.message !== 'string' || !params.message.trim() || Array.from(params.message).length > 500 || !isSmsWithinSegmentLimit(params.message)) {
     throw new Error('A church ID and SMS message of at most 500 characters are required.');
   }
-  if (!Array.isArray(params.recipients) || params.recipients.length < 1 || params.recipients.length > 250) {
-    throw new Error('Broadcasts must contain between 1 and 250 recipients.');
+  if (!Array.isArray(params.recipients) || params.recipients.length < 1 || params.recipients.length > MAX_RECIPIENTS_PER_BROADCAST) {
+    throw new Error(`Broadcasts must contain between 1 and ${MAX_RECIPIENTS_PER_BROADCAST.toLocaleString()} recipients.`);
   }
   const scopedDb = await tenantScopedAdmin(params.tenantId);
   const batchId = randomUUID();
@@ -89,9 +100,28 @@ export async function enqueueBroadcast(params: EnqueueBroadcastParams): Promise<
     .insert(rows)
     .select('id');
   if (error) throw new Error(`Queue insert failed: ${error.message}`);
-  const queueIds = (data ?? []).map((row: { id: string }) => row.id);
+  const insertedIds = (data ?? []).map((row: { id: string }) => row.id);
+  // PostgREST may cap returned rows even though the atomic insert committed all
+  // 2,000. Re-read the batch in stable pages so the immediate dispatcher gets
+  // every ID; if that read is temporarily unavailable, the durable worker can
+  // still recover the saved rows and the successful enqueue is not misreported.
+  const queuedRows = await fetchAllSupabasePages<{ id: string }>(
+    (from, to) => scopedDb
+      .church('sms_queue')
+      .select('id')
+      .like('idempotency_key', `bcast_${batchId}_%`)
+      .order('id', { ascending: true })
+      .range(from, to),
+    BROADCAST_QUEUE_PAGE_SIZE,
+  );
+  const queueIds = queuedRows.error
+    ? insertedIds
+    : (queuedRows.data ?? []).map((row) => row.id);
+  if (queuedRows.error) {
+    console.error('[Queue] Could not read all IDs for immediate broadcast dispatch; durable queue recovery will retry.', queuedRows.error);
+  }
 
-  return { broadcastId: batchId, enqueued: queueIds.length, skipped, queueIds };
+  return { broadcastId: batchId, enqueued: rows.length, skipped, queueIds };
 }
 
 /** Progress is computed from the live queue only; no church.broadcasts schema is assumed. */
@@ -100,16 +130,21 @@ export async function getBroadcastStatus(
   tenantId: string,
 ): Promise<BroadcastStatus | null> {
   const scopedDb = await tenantScopedAdmin(tenantId);
-  const { data: rows, error } = await scopedDb
-    .church('sms_queue')
-    .select('*')
-    .like('idempotency_key', `bcast_${batchId}_%`);
+  const { data: rows, error } = await fetchAllSupabasePages<QueueStatusRow>(
+    (from, to) => scopedDb
+      .church('sms_queue')
+      .select('*')
+      .like('idempotency_key', `bcast_${batchId}_%`)
+      .order('id', { ascending: true })
+      .range(from, to),
+    BROADCAST_QUEUE_PAGE_SIZE,
+  );
 
-  if (error) throw new Error(`Could not read queue batch status: ${error.message}`);
+  if (error) throw new Error(`Could not read queue batch status: ${error instanceof Error ? error.message : 'database query failed'}`);
   if (!rows?.length) return null;
 
-  const sent = rows.filter((row: { status: string }) => hasSmsQueueStatus(row.status, SMS_QUEUE_STATUS.sent)).length;
-  const failed = rows.filter((row: { status: string }) =>
+  const sent = rows.filter((row) => hasSmsQueueStatus(row.status, SMS_QUEUE_STATUS.sent)).length;
+  const failed = rows.filter((row) =>
     hasSmsQueueStatus(row.status, SMS_QUEUE_STATUS.failed) || hasSmsQueueStatus(row.status, SMS_QUEUE_STATUS.cancelled),
   ).length;
   const pending = rows.length - sent - failed;
