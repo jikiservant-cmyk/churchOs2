@@ -2,6 +2,7 @@ import { createAdminClient } from '@/lib/supabase/server';
 import { normalizeUgPhone } from '@/lib/utils';
 import { checkRateLimit } from '@/lib/security/rate-limit';
 import { isSmsWithinSegmentLimit, smsSegmentCount } from '@/supabase/functions/_shared/sms-length';
+import { MAX_BROADCAST_SMS_VOLUME } from '@/lib/sms-broadcast-limits';
 import { hasSmsQueueStatus, SMS_QUEUE_STATUS } from '@/lib/sms-queue-status';
 import { readQueueMessage } from '@/lib/sms-queue-message';
 
@@ -73,7 +74,7 @@ export async function enqueueSmsDispatch(input: EnqueueSmsInput): Promise<Enqueu
   const volumeLimit = await checkRateLimit({
     namespace: 'sms-volume-tenant',
     subject: input.tenantId,
-    limit: 1_000,
+    limit: MAX_BROADCAST_SMS_VOLUME,
     windowSeconds: 60 * 60,
     cost: smsSegmentCount(message),
   });

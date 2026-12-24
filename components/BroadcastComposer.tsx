@@ -2,7 +2,7 @@
 
 import { useState, useRef, useMemo, useEffect } from 'react';
 import { Send, AlertCircle, Loader2, CheckCircle2, User, UserCheck, UserPlus, Search, CheckSquare, Square } from 'lucide-react';
-import { normalizeUgPhone } from '@/lib/utils';
+import { MAX_RECIPIENTS_PER_BROADCAST } from '@/lib/sms-broadcast-limits';
 import { useRouter } from 'next/navigation';
 
 export default function BroadcastComposer({ members, churchId }: { 
@@ -54,9 +54,10 @@ export default function BroadcastComposer({ members, churchId }: {
   // Final members to be sent to (intersection of group filter and manual selection)
   const finalMembers = useMemo(() => {
     const selected = groupFilteredMembers.filter(m => selectedIds.has(m.id));
-    return recipientLimit && typeof recipientLimit === 'number' && recipientLimit > 0 
-      ? selected.slice(0, recipientLimit) 
-      : selected;
+    const limit = recipientLimit && typeof recipientLimit === 'number' && recipientLimit > 0
+      ? Math.min(recipientLimit, MAX_RECIPIENTS_PER_BROADCAST)
+      : MAX_RECIPIENTS_PER_BROADCAST;
+    return selected.slice(0, limit);
   }, [groupFilteredMembers, selectedIds, recipientLimit]);
 
   const toggleMember = (id: string) => {
@@ -106,14 +107,9 @@ export default function BroadcastComposer({ members, churchId }: {
           message,
           churchId,
           audience,
-          recipientIds: finalMembers.map(m => m.id),
-          recipients: finalMembers
-            .map(m => ({
-              id: m.id,
-              full_name: m.full_name,
-              phone_number: normalizeUgPhone(m.phone_number)
-            }))
-            .filter(m => m.phone_number !== null)
+          // The server reloads recipient names and phone numbers from the
+          // tenant-scoped database; send only IDs to keep large batches small.
+          recipients: finalMembers.map(m => ({ id: m.id }))
         })
       });
 
@@ -165,7 +161,7 @@ export default function BroadcastComposer({ members, churchId }: {
               <div>
                 <h4 className="text-[13px] font-bold text-[#7A4F30] uppercase tracking-wider">Recipient Audience</h4>
                 <p className="text-[12px] text-[#9A7E65] mt-1 font-medium leading-relaxed">
-                  Sending to <span className="text-[#B5622A] font-bold">{finalMembers.length}</span> selected recipients from <span className="font-bold">{audienceLabels[audience]}</span>.
+                  Sending to <span className="text-[#B5622A] font-bold">{finalMembers.length}</span> selected recipients from <span className="font-bold">{audienceLabels[audience]}</span>. A broadcast can include up to {MAX_RECIPIENTS_PER_BROADCAST.toLocaleString()} recipients.
                 </p>
               </div>
             </div>
@@ -176,10 +172,11 @@ export default function BroadcastComposer({ members, churchId }: {
                   type="number"
                   placeholder="All"
                   value={recipientLimit}
-                  onChange={(e) => setRecipientLimit(e.target.value === '' ? '' : Math.max(1, parseInt(e.target.value) || 0))}
+                  onChange={(e) => setRecipientLimit(e.target.value === '' ? '' : Math.min(MAX_RECIPIENTS_PER_BROADCAST, Math.max(1, parseInt(e.target.value) || 0)))}
                   className="w-20 px-3 py-2 bg-white border border-[rgba(181,98,42,0.2)] rounded-lg text-sm font-bold text-[#1E1208] outline-none focus:border-[#B5622A] shadow-sm disabled:opacity-50"
                   disabled={isSending}
                   min={1}
+                  max={MAX_RECIPIENTS_PER_BROADCAST}
                 />
               </div>
               <div className="flex flex-col flex-1 sm:flex-initial">

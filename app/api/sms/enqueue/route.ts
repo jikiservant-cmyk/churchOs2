@@ -15,9 +15,12 @@ import { readBoundedJson } from '@/lib/http/read-json';
 import { checkRateLimit } from '@/lib/security/rate-limit';
 import { isSameOriginRequestForHeaders, SMS_BROADCAST_ROLES } from '@/lib/auth-security';
 import { isSmsWithinSegmentLimit, smsSegmentCount } from '@/supabase/functions/_shared/sms-length';
+import {
+  MAX_BROADCAST_REQUEST_BYTES,
+  MAX_BROADCAST_SMS_VOLUME,
+  MAX_RECIPIENTS_PER_BROADCAST,
+} from '@/lib/sms-broadcast-limits';
 
-const MAX_REQUEST_BYTES = 64 * 1024;
-const MAX_RECIPIENTS_PER_BROADCAST = 250;
 const MAX_SMS_CHARACTERS = 500;
 
 export async function POST(req: Request) {
@@ -25,7 +28,7 @@ export async function POST(req: Request) {
     if (!isSameOriginRequestForHeaders(req.headers.get('origin'), req.headers, req.url)) {
       return NextResponse.json({ error: 'Cross-origin request denied.' }, { status: 403 });
     }
-    const parsed = await readBoundedJson<unknown>(req, MAX_REQUEST_BYTES);
+    const parsed = await readBoundedJson<unknown>(req, MAX_BROADCAST_REQUEST_BYTES);
     if (!parsed.ok) {
       return NextResponse.json({ error: parsed.error }, { status: parsed.status });
     }
@@ -41,7 +44,7 @@ export async function POST(req: Request) {
         typeof churchId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(churchId) ||
         !Array.isArray(recipients) || recipients.length === 0 || recipients.length > MAX_RECIPIENTS_PER_BROADCAST) {
       return NextResponse.json(
-        { error: 'Provide a message of at most 500 characters and 4 SMS segments, a valid church ID, and 1–250 recipients.' },
+        { error: 'Provide a message of at most 500 characters and 4 SMS segments, a valid church ID, and 1–2,000 recipients.' },
         { status: 400 },
       );
     }
@@ -120,55 +123,80 @@ export async function POST(req: Request) {
       );
     }
 
-    let verifiedRecipients: Array<{ id: string; full_name: string; phone_number: string }> = [];
-
-    const [membersRes, convertsRes] = await Promise.all([
-      adminSupabaseForAuth
-        .schema('church')
-        .from('members')
-        .select('id, full_name, phone_number')
-        .eq('church_id', churchId)
-        .in('id', requestedIds),
-      adminSupabaseForAuth
-        .schema('church')
-        .from('new_converts')
-        .select('id, full_name, phone_number')
-        .eq('church_id', churchId)
-        .in('id', requestedIds)
-    ]);
-
-    const memberRecipients = (membersRes.data || []).map(m => ({
-      id: m.id,
-      full_name: m.full_name,
-      phone_number: normalizeUgPhone(m.phone_number)
-    }));
-
-    const convertRecipients = (convertsRes.data || []).map(c => ({
-      id: c.id,
-      full_name: c.full_name,
-      phone_number: normalizeUgPhone(c.phone_number)
-    }));
-
-    verifiedRecipients = [...memberRecipients, ...convertRecipients].filter(
-      (r): r is { id: string; full_name: string; phone_number: string } => !!r.phone_number
+    const verifiedRecipients: Array<{ id: string; full_name: string; phone_number: string }> = [];
+    // Keep PostgREST `in` filters below common request-URI limits. 2,000 UUIDs
+    // in one filter can exceed proxy URL limits even though the JSON body fits.
+    const RECIPIENT_LOOKUP_CHUNK_SIZE = 100;
+    const RECIPIENT_LOOKUP_CONCURRENCY = 5;
+    const idChunks = Array.from({ length: Math.ceil(requestedIds.length / RECIPIENT_LOOKUP_CHUNK_SIZE) }, (_, index) =>
+      requestedIds.slice(index * RECIPIENT_LOOKUP_CHUNK_SIZE, (index + 1) * RECIPIENT_LOOKUP_CHUNK_SIZE),
     );
+    for (let offset = 0; offset < idChunks.length; offset += RECIPIENT_LOOKUP_CONCURRENCY) {
+      const lookupResults = await Promise.all(idChunks.slice(offset, offset + RECIPIENT_LOOKUP_CONCURRENCY).map(async (idChunk) => {
+        const [membersRes, convertsRes] = await Promise.all([
+          adminSupabaseForAuth
+            .schema('church')
+            .from('members')
+            .select('id, full_name, phone_number')
+            .eq('church_id', churchId)
+            .in('id', idChunk),
+          adminSupabaseForAuth
+            .schema('church')
+            .from('new_converts')
+            .select('id, full_name, phone_number')
+            .eq('church_id', churchId)
+            .in('id', idChunk),
+        ]);
+        return { membersRes, convertsRes };
+      }));
+
+      for (const { membersRes, convertsRes } of lookupResults) {
+        if (membersRes.error || convertsRes.error) {
+          console.error('[Enqueue] Recipient lookup failed:', membersRes.error?.message ?? convertsRes.error?.message);
+          return NextResponse.json({ error: 'Could not verify broadcast recipients. Please try again.' }, { status: 503 });
+        }
+
+        for (const recipient of [...(membersRes.data ?? []), ...(convertsRes.data ?? [])]) {
+          const phoneNumber = normalizeUgPhone(recipient.phone_number);
+          if (phoneNumber) {
+            verifiedRecipients.push({
+              id: recipient.id,
+              full_name: recipient.full_name,
+              phone_number: phoneNumber,
+            });
+          }
+        }
+      }
+    }
 
     if (verifiedRecipients.length === 0) {
       return NextResponse.json({ error: 'No valid authorized recipients found for this church.' }, { status: 400 });
     }
 
-    // Enforce billable SMS segments, not merely request or recipient count.
-    // These quotas are shared with single sends through the same tenant key.
-    const smsVolume = verifiedRecipients.length * smsSegmentCount(message);
-    if (smsVolume > 500) {
+    // Enforce billable SMS segments using the actual personalized body for
+    // each recipient, not just the template's segment count.
+    let smsVolume = 0;
+    for (const recipient of verifiedRecipients) {
+      const name = recipient.full_name?.trim() || 'Member';
+      const personalizedMessage = message
+        .replace(/{name}/gi, name)
+        .replace(/{first_name}/gi, name.split(/\s+/)[0] || 'Member');
+      if (Array.from(personalizedMessage).length > MAX_SMS_CHARACTERS || !isSmsWithinSegmentLimit(personalizedMessage)) {
+        return NextResponse.json({ error: 'A personalized SMS exceeds the 500-character or 4-segment limit.' }, { status: 400 });
+      }
+      smsVolume += smsSegmentCount(personalizedMessage);
+    }
+    // A single maximum-size broadcast must fit; further broadcasts and single
+    // sends remain bounded by the same hourly account/tenant volume buckets.
+    if (smsVolume > MAX_BROADCAST_SMS_VOLUME) {
       return NextResponse.json({ error: 'Hourly SMS volume limit reached.' }, { status: 429 });
     }
     const accountVolumeLimit = await checkRateLimit({
-      namespace: 'sms-volume-account', subject: user.id, limit: 500, windowSeconds: 60 * 60,
+      namespace: 'sms-volume-account', subject: user.id, limit: MAX_BROADCAST_SMS_VOLUME, windowSeconds: 60 * 60,
       cost: smsVolume,
     });
     const tenantVolumeLimit = await checkRateLimit({
-      namespace: 'sms-volume-tenant', subject: churchId, limit: 1_000, windowSeconds: 60 * 60,
+      namespace: 'sms-volume-tenant', subject: churchId, limit: MAX_BROADCAST_SMS_VOLUME, windowSeconds: 60 * 60,
       cost: smsVolume,
     });
     const deniedVolumeLimit = !accountVolumeLimit.allowed ? accountVolumeLimit : tenantVolumeLimit;
