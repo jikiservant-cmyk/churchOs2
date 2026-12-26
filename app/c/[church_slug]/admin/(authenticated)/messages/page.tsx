@@ -9,6 +9,12 @@ import { readWalletWithColumnFallback, walletDerivedBalanceUgx, walletSmsRate } 
 import { fetchAllSupabasePages } from '@/lib/supabase/fetch-all-pages';
 import BroadcastHistory from '@/components/BroadcastHistory';
 import SMSWalletWidget from '@/components/SMSWalletWidget';
+import {
+  broadcastIdFromIdempotencyKey,
+  buildBroadcastHistory,
+  type BroadcastQueueHistoryRow,
+  type BroadcastLogHistoryRow,
+} from '@/lib/broadcast-history';
 
 export const dynamic = 'force-dynamic';
 
@@ -238,69 +244,78 @@ export default async function MessagesPage(props: {
   const remainingSMS = Math.floor(balanceUgx / smsRate);
   const leftoverUGX = balanceUgx % smsRate;
 
-  // Fetch recent SMS logs for broadcast history
-  let smsLogs: any = [];
-  if (church && !isPlaceholder) {
-    const { data } = await supabase
-      .schema("church")
-      .from("sms_logs")
-      .select("id, created_at, body, status")
-      .eq("tenant_id", church.id)
-      .order("created_at", { ascending: false })
-      .limit(200);
-    smsLogs = data || [];
-  }
+  // The queue is authoritative for current broadcasts: one row per recipient,
+  // with the batch UUID embedded in each idempotency key. Probe a bounded set of
+  // recent keys, then fetch every row for each selected batch so large broadcasts
+  // are counted completely rather than being cut off by a PostgREST row limit.
+  const queueHistoryRows: BroadcastQueueHistoryRow[] = [];
+  const loadedQueueBatchIds = new Set<string>();
+  let smsLogs: BroadcastLogHistoryRow[] = [];
+  if (!isPlaceholder) {
+    const { data: candidates, error: candidateError } = await supabase
+      .schema('church')
+      .from('sms_queue')
+      .select('idempotency_key')
+      .eq('tenant_id', church.id)
+      .like('idempotency_key', 'bcast_%')
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(1000);
 
-  // Group by date, then by message to represent a "broadcast" per day
-  const groupedByDateAndMsg = (smsLogs || []).reduce((acc: any, log: any) => {
-    const msgContent = log.body || "";
-    let dateStr = "Unknown Date";
-    try {
-      if (log.created_at) {
-        const d = new Date(log.created_at);
-        if (!isNaN(d.getTime())) {
-          dateStr = d.toLocaleDateString(undefined, {
-            weekday: 'short',
-            year: 'numeric',
-            month: 'short',
-            day: 'numeric',
-          });
+    if (candidateError) {
+      console.warn('[MessagesPage] Could not load recent broadcast queue keys:', candidateError.message);
+    } else {
+      const batchIds: string[] = [];
+      const seenBatchIds = new Set<string>();
+      for (const candidate of candidates ?? []) {
+        const batchId = broadcastIdFromIdempotencyKey(candidate.idempotency_key);
+        if (batchId && !seenBatchIds.has(batchId)) {
+          seenBatchIds.add(batchId);
+          batchIds.push(batchId);
+          if (batchIds.length >= 20) break;
         }
       }
-    } catch {}
 
-    if (!acc[dateStr]) acc[dateStr] = {};
+      const batchResults = await Promise.all(batchIds.map(async (batchId) => {
+        const result = await fetchAllSupabasePages<BroadcastQueueHistoryRow>(
+          (from, to) => supabase
+            .schema('church')
+            .from('sms_queue')
+            .select('idempotency_key, body, status, created_at')
+            .eq('tenant_id', church.id)
+            .like('idempotency_key', `bcast_${batchId}_%`)
+            .order('created_at', { ascending: true })
+            .order('id', { ascending: true })
+            .range(from, to),
+        );
+        return { batchId, ...result };
+      }));
 
-    if (!acc[dateStr][msgContent]) {
-      acc[dateStr][msgContent] = {
-        message: msgContent,
-        created_at: log.created_at || new Date().toISOString(),
-        count: 0,
-        successCount: 0,
-        failedCount: 0,
-      };
+      for (const result of batchResults) {
+        if (result.error) {
+          console.warn(`[MessagesPage] Could not load queue rows for broadcast ${result.batchId}:`, result.error);
+          continue;
+        }
+        loadedQueueBatchIds.add(result.batchId);
+        queueHistoryRows.push(...(result.data ?? []));
+      }
     }
-    
-    acc[dateStr][msgContent].count++;
-    if (log.status?.toLowerCase() === "failed") {
-      acc[dateStr][msgContent].failedCount++;
+
+    const { data: logRows, error: logError } = await supabase
+      .schema('church')
+      .from('sms_logs')
+      .select('idempotency_key, created_at, body, status')
+      .eq('tenant_id', church.id)
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (logError) {
+      console.warn('[MessagesPage] Could not load legacy SMS log history:', logError.message);
     } else {
-      acc[dateStr][msgContent].successCount++;
+      smsLogs = (logRows ?? []) as BroadcastLogHistoryRow[];
     }
-    return acc;
-  }, {});
+  }
 
-  const broadcastDates = Object.entries(groupedByDateAndMsg).map(([dateStr, msgsMap]: [string, any]) => {
-    const messages = Object.values(msgsMap).sort(
-      (a: any, b: any) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-    );
-    const maxDate = Math.max(...messages.map((m: any) => new Date(m.created_at).getTime()));
-    return {
-      dateStr,
-      messages,
-      sortTime: maxDate,
-    };
-  }).sort((a, b) => b.sortTime - a.sortTime);
+  const broadcastDates = buildBroadcastHistory(queueHistoryRows, smsLogs, loadedQueueBatchIds);
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">
